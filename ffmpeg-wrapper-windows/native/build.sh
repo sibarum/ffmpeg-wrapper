@@ -24,6 +24,7 @@ PLATFORM=windows-x86_64
 
 fetch_verified "$FFMPEG_SRC_URL" "ffmpeg/ffmpeg-$FFMPEG_SRC.tar.xz" "$FFMPEG_SRC_SHA"
 fetch_verified "$DAV1D_URL" "ffmpeg/dav1d-$DAV1D.tar.xz" "$DAV1D_SHA"
+fetch_verified "$VULKAN_HEADERS_URL" "ffmpeg/vulkan-headers-$VULKAN_HEADERS.tar.gz" "$VULKAN_HEADERS_SHA"
 fetch_miniaudio
 
 WORK="$PWD/build"
@@ -32,10 +33,11 @@ rm -rf "$PREFIX"
 mkdir -p "$WORK"
 
 build_dav1d "ffmpeg/dav1d-$DAV1D.tar.xz" "$WORK" "$PREFIX"
+unpack_vulkan_headers "ffmpeg/vulkan-headers-$VULKAN_HEADERS.tar.gz" "$WORK/vulkan-headers"
 
 unpack_ffmpeg "ffmpeg/ffmpeg-$FFMPEG_SRC.tar.xz" "$WORK/ffmpeg"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-configure_decoding "$WORK/ffmpeg" "$PREFIX" \
+configure_decoding "$WORK/ffmpeg" "$PREFIX" "$WORK/vulkan-headers/include" \
     --target-os=mingw32 --pkg-config-flags=--static \
     --extra-ldflags="-static-libgcc -static"
 make -C "$WORK/ffmpeg" -j"$(nproc)"
@@ -57,7 +59,7 @@ w() { cygpath -w "$1"; }
 cat > "$BAT" <<BATEOF
 @set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 @call "$VS\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul || exit /b 1
-cl /nologo /O2 /LD /MD /W3 /I "$(w "$COMMON/include")" /I "$(w "$COMMON/miniaudio")" /I "$(w "$PREFIX/include")" "$(w "$COMMON/ffwrap/ffwrap.c")" "$(w "$COMMON/ffwrap/audio.c")" "$(w "$COMMON/ffwrap/level.c")" "$(w "$COMMON/ffwrap/staging.c")" "$(w "$COMMON/ffwrap/miniaudio.c")" /Fe"$(w "$WORK/ffwrap.dll")" /Fo$(w "$WORK")\\ /link /LIBPATH:"$(w "$PREFIX/bin")" avformat.lib avcodec.lib swresample.lib swscale.lib avutil.lib || exit /b 1
+cl /nologo /O2 /LD /MD /W3 /I "$(w "$COMMON/include")" /I "$(w "$COMMON/miniaudio")" /I "$(w "$PREFIX/include")" /I "$(w "$WORK/vulkan-headers/include")" "$(w "$COMMON/ffwrap/ffwrap.c")" "$(w "$COMMON/ffwrap/audio.c")" "$(w "$COMMON/ffwrap/level.c")" "$(w "$COMMON/ffwrap/staging.c")" "$(w "$COMMON/ffwrap/gpu.c")" "$(w "$COMMON/ffwrap/miniaudio.c")" /Fe"$(w "$WORK/ffwrap.dll")" /Fo$(w "$WORK")\\ /link /LIBPATH:"$(w "$PREFIX/bin")" avformat.lib avcodec.lib swresample.lib swscale.lib avutil.lib || exit /b 1
 BATEOF
 MSYS2_ARG_CONV_EXCL='*' cmd.exe /c "$(w "$BAT")"
 

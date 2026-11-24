@@ -239,6 +239,46 @@ public final class Video implements AutoCloseable {
         return k == null ? 0 : k.address();
     }
 
+    /** Whether this video decodes on the GPU ({@link Ffmpeg#openOnGpu}): its frames are images there, kept, never memory. */
+    public boolean onGpu() {
+        MemorySegment h = open();
+        return CApi.ffw_gpu != null && call(() -> (int) CApi.ffw_gpu.invokeExact(h), "ffw_gpu") != 0;
+    }
+
+    /**
+     * How to import the image a frame {@linkplain #keep kept} from this video is in, for a video decoding on the GPU:
+     * asked the first time an image's id ({@link Kept#gpuImage}) is met, since an id is never reused. The handles it
+     * gives stay open until this video is closed or the image's pool is no longer used ({@link #gpuOldest}).
+     */
+    public GpuImage describe(long kept) {
+        MemorySegment h = open();
+        if (kept == 0) {
+            throw new IllegalArgumentException("no kept frame");
+        }
+        if (CApi.ffw_gpu_describe == null) {
+            throw new VideoException("these natives decode nothing on the GPU");
+        }
+        try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+            MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG, GpuImage.FIELDS);
+            MemorySegment k = MemorySegment.ofAddress(kept);
+            int n = call(() -> (int) CApi.ffw_gpu_describe.invokeExact(h, k, out, GpuImage.FIELDS),
+                    "ffw_gpu_describe");
+            if (n != GpuImage.FIELDS) {
+                throw new VideoException("could not describe " + file + "'s image: " + lastError());
+            }
+            return GpuImage.of(out.toArray(ValueLayout.JAVA_LONG));
+        }
+    }
+
+    /**
+     * Images with an id below this are of a pool the decoder no longer uses, since it made a new one (at a change of
+     * size): none is decoded into again, and an importer may let them go once it reads none. 0 on the CPU.
+     */
+    public int gpuOldest() {
+        MemorySegment h = open();
+        return CApi.ffw_gpu_oldest == null ? 0 : call(() -> (int) CApi.ffw_gpu_oldest.invokeExact(h), "ffw_gpu_oldest");
+    }
+
     public boolean closed() {
         return handle == null;
     }

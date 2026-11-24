@@ -69,6 +69,45 @@ public final class Ffmpeg {
         return adopt(handle, h -> new Video(h, file), Ffmpeg::closeVideo);
     }
 
+    /**
+     * Open {@code file} to decode its video on the GPU whose Vulkan device and driver UUIDs are {@code uuids} (32 bytes:
+     * {@code VkPhysicalDeviceIDProperties}' {@code deviceUUID}, then its {@code driverUUID}), through Vulkan Video: H.264,
+     * HEVC, AV1 or VP9. Each frame is then an image on that GPU, never memory here: kept ({@link Video#keep}), it is
+     * described for another process to import and sample ({@link Video#describe}, {@link Kept#gpuImage}).
+     *
+     * <p>Throws {@link VideoException}, with the reason, when the file's video is not decoded on that GPU: the natives
+     * have no GPU decoding, no GPU has those UUIDs, it has no video decode queue or cannot share its images, or the
+     * codec is not one of the four. The caller then {@linkplain #open opens} it on the CPU. A stream the GPU's decoder
+     * will not take after all (a 4:2:2 profile, a size beyond it) fails at the first {@link Video#decode} instead, and
+     * an error mid-stream at the frame it happens on.
+     */
+    public static Video openOnGpu(Path file, byte[] uuids) {
+        if (file == null) {
+            throw new VideoException("no file to open");
+        }
+        if (uuids == null || uuids.length != 32) {
+            throw new VideoException("a GPU is named by its device and driver UUIDs, 32 bytes");
+        }
+        if (CApi.ffw_open_gpu == null) {
+            throw new VideoException("these natives decode nothing on the GPU (built before 2026-11-23)");
+        }
+        MemorySegment handle;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment path = arena.allocateFrom(file.toAbsolutePath().toString());
+            MemorySegment ids = arena.allocate(32);
+            MemorySegment.copy(uuids, 0, ids, java.lang.foreign.ValueLayout.JAVA_BYTE, 0, 32);
+            try {
+                handle = (MemorySegment) CApi.ffw_open_gpu.invokeExact(path, ids);
+            } catch (Throwable t) {
+                throw Video.downcallFailed("ffw_open_gpu", t);
+            }
+        }
+        if (handle.address() == 0) {
+            throw new VideoException("could not open " + file + " on the GPU: " + Video.lastError());
+        }
+        return adopt(handle, h -> new Video(h, file), Ffmpeg::closeVideo);
+    }
+
     /** {@link #openAudio(Path, Audio.Output) Open} {@code file}'s sound, to play out of the system's speakers. */
     public static Audio openAudio(Path file) {
         return openAudio(file, Audio.Output.SPEAKERS);

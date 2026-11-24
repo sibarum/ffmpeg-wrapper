@@ -4,7 +4,7 @@
  *
  * Hand-written, not generated: this header is the contract, and the C in ../ffwrap/ (ffwrap.c for
  * pictures, audio.c for sound) and the Java downcalls in
- * ../../src/main/java/sibarum/ffmpeg/CApi.java are all written against it. Forty-eight functions, no
+ * ../../src/main/java/sibarum/ffmpeg/CApi.java are all written against it. Fifty-six functions, no
  * structs crossing the boundary, two opaque handles. FFmpeg's own structs change layout between major versions; they stay on this side of the
  * line, so the Java never learns one.
  *
@@ -138,6 +138,85 @@ FFW_API void ffw_kept_release(FfwFrame *f);
 /* The chunk a kept frame is in, and each of its four planes' offset into it and stride, in bytes (0 past the
  * last plane). -1 if it is in none. */
 FFW_API int32_t ffw_kept_place(const FfwFrame *f, int64_t *offsets, int32_t *strides);
+
+/* --- decoding on the GPU ---------------------------------------------------------------------------------
+ *
+ * H.264, HEVC, AV1 and VP9 decoded by a GPU's own video decoder, through Vulkan Video (FFmpeg's hwaccels), into images
+ * another process imports and samples where they are: no copy on the CPU or the GPU. The GPU is the caller's, named by
+ * its Vulkan device and driver UUIDs (VkPhysicalDeviceIDProperties), so the importer draws on the very GPU decoding.
+ *
+ * A video opened so decodes with ffw_decode as any other; what it holds is an image, not memory: ffw_plane gives
+ * nothing, and ffw_frame_format names the image's planes ("nv12", "p010le"). The caller keeps each frame it shows
+ * (ffw_keep) and hands its reference elsewhere: the image's id (ffw_gpu_image), the semaphore value its decode signals
+ * (ffw_gpu_value), and, the first time an id is met, how to import it (ffw_gpu_describe). The importer waits for the
+ * value and samples the image in the layout it is in (ffw_gpu_layout: VK_IMAGE_LAYOUT_GENERAL), changing nothing of it,
+ * since the decoder may go on reading the picture as a reference; once nothing of its own reads it, the caller releases
+ * the frame (ffw_kept_release). The decoder writes the image again only once every frame kept from it is released and no
+ * picture refers to it.
+ *
+ * Every failure is the caller's to recover from on the CPU: ffw_open_gpu returning NULL (no such GPU, no video queue on
+ * it, no sharing of images, no unified image layouts for video, not one of the four codecs), or ffw_decode -1 at the
+ * first frame (the GPU's decoder does not take the stream: a 4:4:4 profile, a size beyond it) or later (an error
+ * mid-stream). ffw_last_error says why. */
+
+/* The bytes of the UUIDs ffw_open_gpu takes: the device's, then the driver's. */
+#define FFW_GPU_UUID_BYTES 32
+
+/* Open as ffw_open does, to decode on the GPU named by `uuids` (FFW_GPU_UUID_BYTES). NULL, with the reason, when it
+ * cannot: the caller then opens it with ffw_open. Not for a still or a poster: a frame is never in memory here. */
+FFW_API FfwVideo *ffw_open_gpu(const char *path, const uint8_t *uuids);
+
+/* 1 if v decodes on the GPU (ffw_open_gpu), else 0. */
+FFW_API int32_t ffw_gpu(const FfwVideo *v);
+
+/* A kept frame decoded on the GPU: its image's id, 0 and up, rising and never reused for the video's life; -1 for a
+ * frame kept in memory. */
+FFW_API int32_t ffw_gpu_image(const FfwFrame *f);
+
+/* The value the frame's image's timeline semaphore reaches when its decode is done; -1 for a frame kept in memory. */
+FFW_API int64_t ffw_gpu_value(const FfwFrame *f);
+
+/* The layout the decode leaves the frame's image in (a VkImageLayout), which the importer moves it from; -1 for a frame
+ * kept in memory. */
+FFW_API int32_t ffw_gpu_layout(const FfwFrame *f);
+
+/* Images with an id below this are of a pool the decoder no longer uses (it made a new one, at a change of size):
+ * none is decoded into again, and their importer may let them go once it reads none of them. */
+FFW_API int32_t ffw_gpu_oldest(const FfwVideo *v);
+
+/* How to import the kept frame's image, as FFW_GPU_FIELDS numbers into out (n at least that): its creation, so the
+ * importer makes an image of the same parameters on the same GPU (Vulkan's rule for an opaque handle), its memory and
+ * timeline semaphore as handles of this process (HANDLEs on Windows, which the importer duplicates out of it; file
+ * descriptors elsewhere), and its one video profile. The handles stay this process's, and open, until the video
+ * closes or the image's pool is no longer used (ffw_gpu_oldest). FFW_GPU_FIELDS, or 0 on failure. */
+FFW_API int32_t ffw_gpu_describe(FfwVideo *v, const FfwFrame *f, int64_t *out, int32_t n);
+
+/* Where each of ffw_gpu_describe's numbers is. Vulkan's own values throughout (VkFormat, VkImageCreateFlags, ...). */
+#define FFW_GPU_FORMAT                 0   /* VkFormat: multi-planar, one image (G8_B8R8_2PLANE_420_UNORM, ...) */
+#define FFW_GPU_WIDTH                  1   /* the image's extent: the coded size, at least the frame's */
+#define FFW_GPU_HEIGHT                 2
+#define FFW_GPU_FLAGS                  3   /* VkImageCreateFlags */
+#define FFW_GPU_USAGE                  4   /* VkImageUsageFlags */
+#define FFW_GPU_TILING                 5   /* VkImageTiling */
+#define FFW_GPU_LAYERS                 6   /* array layers */
+#define FFW_GPU_FAMILIES               7   /* queue families shared among, concurrently when more than one */
+#define FFW_GPU_FAMILY0                8   /* ... those families, FFW_GPU_MAX_FAMILIES places */
+#define FFW_GPU_MAX_FAMILIES           8
+#define FFW_GPU_MEMORY_SIZE           16   /* the allocation's bytes */
+#define FFW_GPU_MEMORY_TYPE           17   /* its memory type index */
+#define FFW_GPU_DEDICATED             18   /* 1 if allocated for this image alone (VkMemoryDedicatedAllocateInfo) */
+#define FFW_GPU_MEMORY_HANDLE         19   /* this process's handle to the memory */
+#define FFW_GPU_SEMAPHORE_HANDLE      20   /* this process's handle to the timeline semaphore */
+#define FFW_GPU_MEMORY_HANDLE_TYPE    21   /* VkExternalMemoryHandleTypeFlagBits: opaque Win32, or opaque fd */
+#define FFW_GPU_SEMAPHORE_HANDLE_TYPE 22   /* VkExternalSemaphoreHandleTypeFlagBits */
+#define FFW_GPU_CODEC_OPERATION       23   /* VkVideoProfileInfoKHR: videoCodecOperation */
+#define FFW_GPU_CHROMA                24   /*   chromaSubsampling */
+#define FFW_GPU_LUMA_DEPTH            25   /*   lumaBitDepth */
+#define FFW_GPU_CHROMA_DEPTH          26   /*   chromaBitDepth */
+#define FFW_GPU_USAGE_HINTS           27   /* VkVideoDecodeUsageInfoKHR's hints, chained to the profile; -1 for none */
+#define FFW_GPU_CODEC_PROFILE         28   /* H.264's and HEVC's stdProfileIdc, AV1's and VP9's stdProfile */
+#define FFW_GPU_CODEC_DETAIL          29   /* H.264's pictureLayout, AV1's filmGrainSupport; 0 for the others */
+#define FFW_GPU_FIELDS                30
 
 /* --- sound -------------------------------------------------------------------------------------------
  *

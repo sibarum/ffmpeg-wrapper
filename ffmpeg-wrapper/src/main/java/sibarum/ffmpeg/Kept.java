@@ -65,6 +65,53 @@ public final class Kept {
         }
     }
 
+    /**
+     * The id of the GPU image {@code kept} is in, for a frame of a video decoding on the GPU ({@link Ffmpeg#openOnGpu}):
+     * 0 and up, rising and never reused for its video's life, so an importer imports each id once
+     * ({@link Video#describe}). -1 for a frame kept in memory.
+     */
+    public static int gpuImage(long kept) {
+        MemorySegment k = segment(kept);
+        if (CApi.ffw_gpu_image == null) {
+            return -1;
+        }
+        try {
+            return (int) CApi.ffw_gpu_image.invokeExact(k);
+        } catch (Throwable t) {
+            throw Video.downcallFailed("ffw_gpu_image", t);
+        }
+    }
+
+    /** The value the image's timeline semaphore reaches once {@code kept}'s decode is done; -1 for a frame in memory. */
+    public static long gpuValue(long kept) {
+        MemorySegment k = segment(kept);
+        if (CApi.ffw_gpu_value == null) {
+            return -1;
+        }
+        try {
+            return (long) CApi.ffw_gpu_value.invokeExact(k);
+        } catch (Throwable t) {
+            throw Video.downcallFailed("ffw_gpu_value", t);
+        }
+    }
+
+    /**
+     * The {@code VkImageLayout} {@code kept}'s image is in, and is sampled in where it is ({@code VK_IMAGE_LAYOUT_GENERAL}):
+     * nothing that samples it changes it, since the decoder may go on reading the picture as a reference. -1 for a frame
+     * in memory.
+     */
+    public static int gpuLayout(long kept) {
+        MemorySegment k = segment(kept);
+        if (CApi.ffw_gpu_layout == null) {
+            return -1;
+        }
+        try {
+            return (int) CApi.ffw_gpu_layout.invokeExact(k);
+        } catch (Throwable t) {
+            throw Video.downcallFailed("ffw_gpu_layout", t);
+        }
+    }
+
     private static MemorySegment segment(long kept) {
         if (kept == 0) {
             throw new IllegalArgumentException("no kept frame");

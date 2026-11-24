@@ -14,6 +14,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/pixdesc.h>
@@ -89,6 +90,7 @@ struct FfwVideo {
     int64_t skip_until_us;          /* after a seek, frames that end before this are decoded and dropped */
     int drained;                    /* the demuxer is spent and the decoder has been told so */
     FfwStaging *staging;            /* memory the caller lends, decoded straight into (staging.c) */
+    FfwGpu *gpu;                    /* decoding on the GPU (gpu.c), or NULL */
 };
 
 const char *ffw_version(void) {
@@ -106,6 +108,7 @@ void ffw_close(FfwVideo *v) {
     av_packet_free(&v->packet);
     avcodec_free_context(&v->codec);
     ffwi_staging_drop(v->staging);   /* after the decoder, which gives its blocks back as it goes */
+    ffwi_gpu_free(v->gpu);           /* after the decoder too, which holds the device */
     avformat_close_input(&v->format);
     av_free(v);
 }
@@ -125,7 +128,8 @@ static int resize(FfwVideo *v, uint32_t w, uint32_t h) {
     return 1;
 }
 
-FfwVideo *ffw_open(const char *path) {
+/* Open a file's best video stream, to decode on the GPU named by `uuids` (gpu.c) when it is not NULL. */
+static FfwVideo *open_video(const char *path, const uint8_t *uuids) {
     if (path == NULL || path[0] == '\0') {
         ffwi_fail("no path to open");
         return NULL;
@@ -162,6 +166,21 @@ FfwVideo *ffw_open(const char *path) {
         ffw_close(v);
         return NULL;
     }
+    if (uuids != NULL) {
+        /* The GPU's decoder for the four codecs it takes (FFmpeg's own av1, not dav1d), on a device of its own. */
+        decoder = ffwi_gpu_decoder(v->stream->codecpar->codec_id);
+        if (decoder == NULL) {
+            ffwi_fail("%s is not decoded on the GPU (only H.264, HEVC, AV1 and VP9 are)",
+                      avcodec_get_name(v->stream->codecpar->codec_id));
+            ffw_close(v);
+            return NULL;
+        }
+        v->gpu = ffwi_gpu_new(uuids);
+        if (v->gpu == NULL) {
+            ffw_close(v);
+            return NULL;
+        }
+    }
     v->codec = avcodec_alloc_context3(decoder);
     if (v->codec == NULL) {
         ffwi_fail("out of memory for the decoder");
@@ -181,8 +200,15 @@ FfwVideo *ffw_open(const char *path) {
         ffw_close(v);
         return NULL;
     }
-    v->codec->opaque = v->staging;
-    v->codec->get_buffer2 = ffwi_get_buffer;
+    if (v->gpu != NULL) {
+        if (!ffwi_gpu_setup(v->gpu, v->codec)) {
+            ffw_close(v);
+            return NULL;
+        }
+    } else {
+        v->codec->opaque = v->staging;
+        v->codec->get_buffer2 = ffwi_get_buffer;
+    }
     v->codec->pkt_timebase = v->stream->time_base;
     code = avcodec_open2(v->codec, decoder, NULL);
     if (code < 0) {
@@ -218,6 +244,22 @@ FfwVideo *ffw_open(const char *path) {
         return NULL;
     }
     return v;
+}
+
+FfwVideo *ffw_open(const char *path) {
+    return open_video(path, NULL);
+}
+
+FfwVideo *ffw_open_gpu(const char *path, const uint8_t *uuids) {
+    if (uuids == NULL) {
+        ffwi_fail("no GPU named to decode on");
+        return NULL;
+    }
+    return open_video(path, uuids);
+}
+
+int32_t ffw_gpu(const FfwVideo *v) {
+    return v->gpu != NULL;
 }
 
 uint32_t ffw_width(const FfwVideo *v) {
@@ -274,6 +316,16 @@ int32_t ffw_output(FfwVideo *v, uint32_t width, uint32_t height) {
     return resize(v, width, height);
 }
 
+/* Why decoding failed: on the GPU, the decoder's refusal of the stream when that is why, else FFmpeg's words. */
+static void gpu_failed(FfwVideo *v, const char *doing, int code) {
+    const char *refused = v->gpu != NULL ? ffwi_gpu_refused(v->gpu) : NULL;
+    if (refused != NULL) {
+        ffwi_fail("%s", refused);
+    } else {
+        ffwi_fail_av(doing, code);
+    }
+}
+
 /* The next decoded frame into v->frame: 1, or 0 at the end, or -1. Feeds the decoder packets of the
  * chosen stream until it gives one back, and tells it the end once the file has none left. */
 static int decode(FfwVideo *v) {
@@ -286,7 +338,7 @@ static int decode(FfwVideo *v) {
             return 0;
         }
         if (code != AVERROR(EAGAIN)) {
-            ffwi_fail_av("could not decode a frame", code);
+            gpu_failed(v, "could not decode a frame", code);
             return -1;
         }
         if (v->drained) {
@@ -309,9 +361,10 @@ static int decode(FfwVideo *v) {
         if (v->packet->stream_index == v->index) {
             code = avcodec_send_packet(v->codec, v->packet);
             av_packet_unref(v->packet);
-            /* A damaged packet is the decoder's to skip, as a player would; only running out of memory stops. */
-            if (code == AVERROR(ENOMEM)) {
-                ffwi_fail_av("could not decode a packet", code);
+            /* A damaged packet is the decoder's to skip, as a player would; only running out of memory stops. On the
+             * GPU every error stops: the caller goes on decoding on the CPU, which skips what it cannot read. */
+            if (code == AVERROR(ENOMEM) || (code < 0 && code != AVERROR(EAGAIN) && v->gpu != NULL)) {
+                gpu_failed(v, "could not decode a packet", code);
                 return -1;
             }
         } else {
@@ -343,6 +396,10 @@ static int convert_into(FfwVideo *v, uint8_t *dst, int stride) {
     AVFrame *f = v->frame;
     if (!v->held) {
         ffwi_fail("no decoded frame to convert");
+        return 0;
+    }
+    if (f->format == AV_PIX_FMT_VULKAN) {
+        ffwi_fail("the frame is an image on the GPU, never in memory here: keep it and sample it there");
         return 0;
     }
     settle_color(f);
@@ -412,8 +469,17 @@ int32_t ffw_next(FfwVideo *v) {
     return convert_into(v, v->pixels, (int) v->out_w * 4) ? 1 : -1;
 }
 
+/* The format the frame's samples are in: on the GPU, the image's ("nv12"), not "vulkan". */
+static enum AVPixelFormat sample_format(const FfwVideo *v) {
+    const AVFrame *f = v->frame;
+    if (f->format == AV_PIX_FMT_VULKAN && f->hw_frames_ctx != NULL) {
+        return ((const AVHWFramesContext *) f->hw_frames_ctx->data)->sw_format;
+    }
+    return (enum AVPixelFormat) f->format;
+}
+
 const char *ffw_frame_format(const FfwVideo *v) {
-    return v->held ? av_get_pix_fmt_name((enum AVPixelFormat) v->frame->format) : NULL;
+    return v->held ? av_get_pix_fmt_name(sample_format(v)) : NULL;
 }
 
 uint32_t ffw_frame_width(const FfwVideo *v) {
@@ -425,22 +491,27 @@ uint32_t ffw_frame_height(const FfwVideo *v) {
 }
 
 int32_t ffw_frame_planes(const FfwVideo *v) {
-    return v->held ? av_pix_fmt_count_planes((enum AVPixelFormat) v->frame->format) : 0;
+    return v->held ? av_pix_fmt_count_planes(sample_format(v)) : 0;
+}
+
+/* A frame on the GPU has no plane in memory: its data[0] is the image's AVVkFrame, which never leaves the shim. */
+static int in_memory(const FfwVideo *v) {
+    return v->held && v->frame->format != AV_PIX_FMT_VULKAN;
 }
 
 const uint8_t *ffw_plane(const FfwVideo *v, int32_t i) {
-    return v->held && i >= 0 && i < ffw_frame_planes(v) ? v->frame->data[i] : NULL;
+    return in_memory(v) && i >= 0 && i < ffw_frame_planes(v) ? v->frame->data[i] : NULL;
 }
 
 int32_t ffw_plane_stride(const FfwVideo *v, int32_t i) {
-    return v->held && i >= 0 && i < ffw_frame_planes(v) ? v->frame->linesize[i] : 0;
+    return in_memory(v) && i >= 0 && i < ffw_frame_planes(v) ? v->frame->linesize[i] : 0;
 }
 
 int32_t ffw_plane_rows(const FfwVideo *v, int32_t i) {
     if (!v->held || i < 0 || i >= ffw_frame_planes(v)) {
         return 0;
     }
-    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat) v->frame->format);
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(sample_format(v));
     int h = v->frame->height;
     return (i == 1 || i == 2) && d != NULL ? AV_CEIL_RSHIFT(h, d->log2_chroma_h) : h;
 }
@@ -530,6 +601,9 @@ FfwFrame *ffw_keep(FfwVideo *v) {
         ffwi_fail("no decoded frame to keep");
         return NULL;
     }
+    if (v->gpu != NULL) {
+        return (FfwFrame *) ffwi_gpu_keep(v->gpu, v->frame);
+    }
     return (FfwFrame *) ffwi_staging_keep(v->staging, v->codec, v->frame);
 }
 
@@ -547,9 +621,39 @@ void ffw_kept_release(FfwFrame *f) {
 }
 
 int32_t ffw_kept_place(const FfwFrame *f, int64_t *offsets, int32_t *strides) {
+    if (ffwi_gpu_image((const AVFrame *) f) >= 0) {
+        ffwi_fail("the frame is an image on the GPU, in no chunk of the staging");
+        return -1;
+    }
     int32_t chunk = ffwi_kept_place((const AVFrame *) f, offsets, strides);
     if (chunk < 0) {
         ffwi_fail("the frame is in no chunk of the staging");
     }
     return chunk;
+}
+
+/* --- decoding on the GPU: gpu.c, through the video's own --- */
+
+int32_t ffw_gpu_image(const FfwFrame *f) {
+    return ffwi_gpu_image((const AVFrame *) f);
+}
+
+int64_t ffw_gpu_value(const FfwFrame *f) {
+    return ffwi_gpu_value((const AVFrame *) f);
+}
+
+int32_t ffw_gpu_layout(const FfwFrame *f) {
+    return ffwi_gpu_layout((const AVFrame *) f);
+}
+
+int32_t ffw_gpu_oldest(const FfwVideo *v) {
+    return v->gpu != NULL ? ffwi_gpu_oldest(v->gpu) : 0;
+}
+
+int32_t ffw_gpu_describe(FfwVideo *v, const FfwFrame *f, int64_t *out, int32_t n) {
+    if (v->gpu == NULL) {
+        ffwi_fail("the video does not decode on the GPU");
+        return 0;
+    }
+    return ffwi_gpu_describe(v->gpu, (const AVFrame *) f, out, n);
 }

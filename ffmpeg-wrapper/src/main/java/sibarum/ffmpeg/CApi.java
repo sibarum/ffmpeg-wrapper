@@ -79,6 +79,16 @@ final class CApi {
     static final MethodHandle ffw_kept_place =
             h("ffw_kept_place", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
 
+    // decoding on the GPU: optional, so natives built before it (2026-11-23) load as before and decode on the CPU only
+    static final MethodHandle ffw_open_gpu = optional("ffw_open_gpu", FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS));
+    static final MethodHandle ffw_gpu = optional("ffw_gpu", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    static final MethodHandle ffw_gpu_image = optional("ffw_gpu_image", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    static final MethodHandle ffw_gpu_value = optional("ffw_gpu_value", FunctionDescriptor.of(JAVA_LONG, ADDRESS));
+    static final MethodHandle ffw_gpu_layout = optional("ffw_gpu_layout", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    static final MethodHandle ffw_gpu_oldest = optional("ffw_gpu_oldest", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    static final MethodHandle ffw_gpu_describe =
+            optional("ffw_gpu_describe", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
+
     // sound
     static final MethodHandle ffw_audio_open =
             h("ffw_audio_open", FunctionDescriptor.of(ADDRESS, ADDRESS, JAVA_INT));

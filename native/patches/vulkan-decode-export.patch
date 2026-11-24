@@ -1,0 +1,245 @@
+ffmpeg-wrapper: a Vulkan decoder's frames, exportable to another process and sampled there where they are.
+
+- hwcontext_vulkan.c, try_export_flags: ask whether an image is exportable with its video profiles and its own create
+  flags; without them the query failed for every decoder's frame, so none was ever made exportable.
+- vulkan_decode.c and hwcontext_vulkan.c (vulkan_frames_init): no encode usage on a decoder's pictures, which are imported elsewhere with their
+  usage as it is (an encode usage would oblige the importer to enable video encoding, and makes them video-profile
+  independent besides).
+- VK_KHR_unified_image_layouts enabled where the device has it, and with its unifiedImageLayoutsVideo a decode's
+  pictures kept in VK_IMAGE_LAYOUT_GENERAL throughout (vulkan_decode.c, and their first layout in
+  hwcontext_vulkan.c). A driver that decodes into its DPB (NVIDIA's only mode) hands out a frame the decoder goes on
+  reading as a reference; in GENERAL it is sampled by another process as it is, with no layout changed under the
+  decoder, whose AVVkFrame state that process cannot share.
+
+--- a/libavcodec/vulkan_decode.c	2026-11-23 18:44:37.449804700 -0500
++++ b/libavcodec/vulkan_decode.c	2026-11-23 19:11:36.630195800 -0500
+@@ -24,6 +24,24 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/vulkan_loader.h"
+ 
++/* ffmpeg-wrapper: the layout a decode's pictures are in, output and reference alike. With the device's unified image
++ * layouts for video (VK_KHR_unified_image_layouts, unifiedImageLayoutsVideo), GENERAL, as every other use of them is:
++ * then a frame handed out, which the decoder may go on reading as a reference, is sampled where it is, by anything,
++ * with no layout to change under the decoder (a process importing it cannot share this one's AVVkFrame state). */
++static VkImageLayout decode_layout(FFVulkanContext *s, VkImageLayout specific)
++{
++#ifdef VK_KHR_unified_image_layouts
++    const VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR *u;
++    if (!(s->extensions & FF_VK_EXT_UNIFIED_LAYOUTS))
++        return specific;
++    u = ff_vk_find_struct(s->hwctx->device_features.pNext,
++                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR);
++    if (u && u->unifiedImageLayoutsVideo)
++        return VK_IMAGE_LAYOUT_GENERAL;
++#endif
++    return specific;
++}
++
+ #define DECODER_IS_SDR(codec_id) \
+     (((codec_id) == AV_CODEC_ID_FFV1) || \
+      ((codec_id) == AV_CODEC_ID_DPX) || \
+@@ -574,9 +592,9 @@
+         .srcAccessMask = VK_ACCESS_2_NONE,
+         .dstAccessMask = VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+         .oldLayout = vkf->layout[0],
+-        .newLayout = (layered_dpb || vp->dpb_frame) ?
++        .newLayout = decode_layout(&ctx->s, (layered_dpb || vp->dpb_frame) ?
+                      VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR :
+-                     VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, /* Spec, 07252 utter madness */
++                     VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR), /* Spec, 07252 utter madness */
+         .srcQueueFamilyIndex = vkf->queue_family[0],
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = vkf->img[0],
+@@ -632,7 +650,7 @@
+                     .dstAccessMask = VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR |
+                                      VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+                     .oldLayout = rvkf->layout[0],
+-                    .newLayout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
++                    .newLayout = decode_layout(&ctx->s, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR),
+                     .srcQueueFamilyIndex = rvkf->queue_family[0],
+                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                     .image = rvkf->img[0],
+@@ -1053,10 +1071,8 @@
+                               VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT         |
+                               VK_IMAGE_USAGE_SAMPLED_BIT;
+-
+-        if ((ctx->s.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
+-            (ctx->s.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_1))
+-            fmt_info.imageUsage |= VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
++        /* ffmpeg-wrapper: no encode usage on a decoder's pictures, which are exported and imported elsewhere with their
++         * usage as it is (an encode usage would oblige the importer to enable video encoding). */
+     }
+ 
+     /* Get the format of the images necessary */
+@@ -1223,16 +1239,10 @@
+                    VK_IMAGE_USAGE_SAMPLED_BIT;
+ 
+     if (prof) {
+-        FFVulkanDecodeShared *ctx;
+-
+         hwfc->usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+         if (!dec->dedicated_dpb)
+             hwfc->usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+-
+-        ctx = dec->shared_ctx;
+-        if ((ctx->s.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
+-            (ctx->s.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_1))
+-            hwfc->usage |= VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
++        /* ffmpeg-wrapper: no encode usage, as in vulkan_decode_get_profile. */
+     }
+ 
+     return err;
+--- a/libavutil/hwcontext_vulkan.c	2026-11-23 18:44:37.427435000 -0500
++++ b/libavutil/hwcontext_vulkan.c	2026-11-23 19:07:58.108185700 -0500
+@@ -103,6 +103,9 @@
+ #ifdef VK_KHR_video_maintenance2
+     VkPhysicalDeviceVideoMaintenance2FeaturesKHR video_maintenance_2;
+ #endif
++#ifdef VK_KHR_unified_image_layouts
++    VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR unified_layouts;
++#endif
+ #ifdef VK_KHR_video_decode_vp9
+     VkPhysicalDeviceVideoDecodeVP9FeaturesKHR vp9_decode;
+ #endif
+@@ -260,6 +263,10 @@
+     FF_VK_STRUCT_EXT(s, &feats->device, &feats->video_maintenance_2, FF_VK_EXT_VIDEO_MAINTENANCE_2,
+                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_2_FEATURES_KHR);
+ #endif
++#ifdef VK_KHR_unified_image_layouts
++    FF_VK_STRUCT_EXT(s, &feats->device, &feats->unified_layouts, FF_VK_EXT_UNIFIED_LAYOUTS,
++                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR);
++#endif
+ #ifdef VK_KHR_video_decode_vp9
+     FF_VK_STRUCT_EXT(s, &feats->device, &feats->vp9_decode, FF_VK_EXT_VIDEO_DECODE_VP9,
+                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR);
+@@ -358,6 +365,10 @@
+ #ifdef VK_KHR_video_maintenance2
+     COPY_VAL(video_maintenance_2.videoMaintenance2);
+ #endif
++#ifdef VK_KHR_unified_image_layouts
++    COPY_VAL(unified_layouts.unifiedImageLayouts);
++    COPY_VAL(unified_layouts.unifiedImageLayoutsVideo);
++#endif
+ 
+ #ifdef VK_KHR_video_decode_vp9
+     COPY_VAL(vp9_decode.videoDecodeVP9);
+@@ -707,6 +718,9 @@
+ #ifdef VK_KHR_video_maintenance2
+     { VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME,              FF_VK_EXT_VIDEO_MAINTENANCE_2    },
+ #endif
++#ifdef VK_KHR_unified_image_layouts
++    { VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,            FF_VK_EXT_UNIFIED_LAYOUTS        },
++#endif
+ 
+     /* Imports/exports */
+     { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,               FF_VK_EXT_EXTERNAL_FD_MEMORY     },
+@@ -2524,9 +2538,19 @@
+     PREP_MODE_ENCODING_DPB,
+ };
+ 
+-static void switch_new_props(enum PrepMode pmode, VkImageLayout *new_layout,
++static void switch_new_props(VulkanDevicePriv *p, enum PrepMode pmode, VkImageLayout *new_layout,
+                              VkAccessFlags2 *new_access)
+ {
++    /* ffmpeg-wrapper: with unified image layouts for video, a decode's pictures are GENERAL from the start, as
++     * libavcodec/vulkan_decode.c keeps them, so whatever samples them elsewhere needs no layout of its own. */
++#ifdef VK_KHR_unified_image_layouts
++    if ((pmode == PREP_MODE_DECODING_DST || pmode == PREP_MODE_DECODING_DPB) &&
++        (p->vkctx.extensions & FF_VK_EXT_UNIFIED_LAYOUTS) && p->feats.unified_layouts.unifiedImageLayoutsVideo) {
++        *new_layout = VK_IMAGE_LAYOUT_GENERAL;
++        *new_access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++        return;
++    }
++#endif
+     switch (pmode) {
+     case PREP_MODE_GENERAL:
+         *new_layout = VK_IMAGE_LAYOUT_GENERAL;
+@@ -2570,7 +2594,7 @@
+ 
+     VkImageLayout new_layout;
+     VkAccessFlags2 new_access;
+-    switch_new_props(pmode, &new_layout, &new_access);
++    switch_new_props(p, pmode, &new_layout, &new_access);
+ 
+     uint32_t dst_qf = p->nb_img_qfs > 1 ? VK_QUEUE_FAMILY_IGNORED : p->img_qfs[0];
+     VkPipelineStageFlagBits2 src_stage = VK_PIPELINE_STAGE_2_NONE;
+@@ -2633,7 +2657,7 @@
+ 
+     VkImageLayout new_layout;
+     VkAccessFlags2 new_access;
+-    switch_new_props(pmode, &new_layout, &new_access);
++    switch_new_props(p, pmode, &new_layout, &new_access);
+ 
+     int i;
+     for (i = 0; i < p->vkctx.host_image_props.copyDstLayoutCount; i++) {
+@@ -2827,6 +2851,14 @@
+     int has_mods = hwctx->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && drm_mod_info;
+     int nb_mods;
+ 
++    /* ffmpeg-wrapper: an image with a video usage is only valid, and so only exportable, with its video profiles, so
++     * they are asked about with it (a copy, since the chain's own links lead elsewhere). Without them the query fails
++     * and a decoder's frames were never exportable. */
++    const VkVideoProfileListInfoKHR *profiles =
++        ff_vk_find_struct(hwctx->create_pnext, VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR);
++    VkVideoProfileListInfoKHR profiles_alone = profiles ? *profiles : (VkVideoProfileListInfoKHR) { 0 };
++    profiles_alone.pNext = NULL;
++
+     VkExternalImageFormatProperties eprops = {
+         .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES_KHR,
+     };
+@@ -2845,7 +2877,7 @@
+     VkPhysicalDeviceExternalImageFormatInfo enext = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+         .handleType = exp,
+-        .pNext = has_mods ? &phy_dev_mod_info : NULL,
++        .pNext = has_mods ? (void *) &phy_dev_mod_info : profiles ? (void *) &profiles_alone : NULL,
+     };
+     VkPhysicalDeviceImageFormatInfo2 pinfo = {
+         .sType  = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+@@ -2854,7 +2886,9 @@
+         .type   = VK_IMAGE_TYPE_2D,
+         .tiling = hwctx->tiling,
+         .usage  = hwctx->usage,
+-        .flags  = VK_IMAGE_CREATE_ALIAS_BIT,
++        /* ffmpeg-wrapper: with the flags the images are made with (a planar format's storage use needs its
++         * extended usage), not ALIAS alone */
++        .flags  = hwctx->img_flags | VK_IMAGE_CREATE_ALIAS_BIT,
+     };
+ 
+     nb_mods = has_mods ? drm_mod_info->drmFormatModifierCount : 1;
+@@ -3056,8 +3090,10 @@
+             !(p->dprops.driverID == VK_DRIVER_ID_MOLTENVK))
+             hwctx->usage |= supported_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+ 
+-        /* Enables encoding of images, if supported by format and extensions */
+-        if ((supported_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
++        /* Enables encoding of images, if supported by format and extensions.
++         * ffmpeg-wrapper: not a decoder's output, which is exported and imported elsewhere with its usage as it is. */
++        if (!(hwctx->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) &&
++            (supported_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+             (p->vkctx.extensions & FF_VK_EXT_VIDEO_ENCODE_QUEUE) &&
+             (p->vkctx.extensions & FF_VK_EXT_VIDEO_MAINTENANCE_1))
+             hwctx->usage |= VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
+--- a/libavutil/vulkan_functions.h	2026-11-23 19:06:36.896073500 -0500
++++ b/libavutil/vulkan_functions.h	2026-11-23 19:06:47.747241000 -0500
+@@ -58,6 +58,7 @@
+ #define FF_VK_EXT_VIDEO_QUEUE            (1ULL << 36) /* VK_KHR_video_queue */
+ #define FF_VK_EXT_VIDEO_MAINTENANCE_1    (1ULL << 37) /* VK_KHR_video_maintenance1 */
+ #define FF_VK_EXT_VIDEO_MAINTENANCE_2    (1ULL << 38) /* VK_KHR_video_maintenance2 */
++#define FF_VK_EXT_UNIFIED_LAYOUTS        (1ULL << 39) /* VK_KHR_unified_image_layouts (ffmpeg-wrapper) */
+ 
+ #define FF_VK_EXT_VIDEO_DECODE_QUEUE     (1ULL << 40) /* VK_KHR_video_decode_queue */
+ #define FF_VK_EXT_VIDEO_DECODE_H264      (1ULL << 41) /* VK_KHR_video_decode_h264 */
+--- a/libavutil/vulkan_loader.h	2026-11-23 19:06:36.926094800 -0500
++++ b/libavutil/vulkan_loader.h	2026-11-23 19:06:51.346947100 -0500
+@@ -71,6 +71,9 @@
+         { VK_EXT_ZERO_INITIALIZE_DEVICE_MEMORY_EXTENSION_NAME, FF_VK_EXT_ZERO_INITIALIZE    },
+ #endif
+         { VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME,       FF_VK_EXT_VIDEO_MAINTENANCE_1    },
++#ifdef VK_KHR_unified_image_layouts
++        { VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,     FF_VK_EXT_UNIFIED_LAYOUTS        },
++#endif
+ #ifdef VK_KHR_video_maintenance2
+         { VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME,       FF_VK_EXT_VIDEO_MAINTENANCE_2    },
+ #endif

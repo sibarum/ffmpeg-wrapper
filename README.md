@@ -8,7 +8,7 @@ Two halves, each over an FFmpeg of its own, so an application carries only the h
 
 | Artifact | What it holds | Windows natives |
 | --- | --- | --- |
-| `ffmpeg-wrapper` | `Ffmpeg.open`, `Video`, `Audio`: every decoder FFmpeg has of its own, and dav1d, over an LGPL FFmpeg built from source and the `ffwrap` shim (40 functions) | 23 MB |
+| `ffmpeg-wrapper` | `Ffmpeg.open`, `Video`, `Audio`: every decoder FFmpeg has of its own, and dav1d, over an LGPL FFmpeg built from source and the `ffwrap` shim (56 functions), and H.264, HEVC, AV1 and VP9 on the GPU through Vulkan Video | 24 MB |
 | `ffmpeg-wrapper-record` | `Recording`: the AV1 encoders (SVT-AV1, NVENC, Quick Sync, AMF) and the Matroska and WebM muxers, over an FFmpeg built from source with nothing else and the `ffrecord` shim (8 functions) | 14 MB |
 
 ```java
@@ -73,6 +73,40 @@ and BT.601 below, which is the convention. Full and limited range are both honou
 Frames come out at the **display** size: the sample aspect ratio is applied to the width, so anamorphic
 DVD video is not squashed. A rotation in the file's display matrix (phone video shot upright) is
 **not** applied yet.
+
+## Decoding on the GPU
+
+`Ffmpeg.openOnGpu(path, uuids)` opens a file to decode its video on the GPU whose Vulkan device and driver UUIDs are
+`uuids` (32 bytes, `VkPhysicalDeviceIDProperties`), through Vulkan Video's fixed-function decoders: H.264, HEVC, AV1
+and VP9, FFmpeg's four Vulkan hwaccels and nothing else of Vulkan's (no filter, no compute-shader decoder). The GPU is
+the caller's: a process that draws on a GPU names it, and the frames are decoded on that same GPU for it to sample.
+
+Each frame is then an image on the GPU, never memory here. Kept (`Video.keep`), it is a reference with an image id
+(`Kept.gpuImage`), the timeline value its decode signals (`Kept.gpuValue`) and its layout (`Kept.gpuLayout`, always
+`GENERAL`). The first time an id is met, `Video.describe` says how another process imports the image: its creation
+parameters, its one video profile, and its memory and semaphore as handles of this process (Win32 handles, which the
+importer duplicates out of it; file descriptors on Linux). The importer waits for the value and samples the image where
+it is, changing nothing of it, and the caller releases the frame once nothing reads it. No pixel is copied.
+vexelray-codec's decoder worker does exactly this for a video playing in an application, and vexelray's
+`FeedSlots.importImage` is the importing end.
+
+Whatever cannot be decoded so is said, and is the caller's to decode on the CPU instead with `Ffmpeg.open`.
+`openOnGpu` throws when the natives have no GPU half (built before 2026-11-23), no GPU has those UUIDs, it has no video
+decode queue (llvmpipe, lavapipe), it cannot share images or semaphores by handle, or it lacks unified image layouts for
+video, or when the codec is not one of the four. The first `decode` throws when the GPU's decoder does not take the
+stream (a 4:4:4 profile, a size beyond it: "the GPU's decoder does not take vp9 Profile 1, yuv444p"); a later one throws
+on an error mid-stream, where on the CPU a damaged packet is skipped.
+
+Opening costs most of a second, nearly all of it Vulkan making a device; decoding then runs at 1,265 to 1,658 frames a
+second on an RTX 5070 Ti (1080p H.264, HEVC Main 10 and AV1; 720p VP9).
+
+**What FFmpeg is patched for** (`native/patches/vulkan-decode-export.patch`, which travels beside the libraries). A
+Vulkan decoder's frames were never exportable: whether an image can be exported was asked without its video profiles,
+which an image with a video usage is invalid without, so the answer was always no. The patch asks with them. It keeps
+every decoded picture in `VK_IMAGE_LAYOUT_GENERAL` where the device has `VK_KHR_unified_image_layouts` for video:
+NVIDIA's decoders write their output into their DPB, so a frame handed out is a reference the decoder goes on reading,
+and an importer in another process can sample it only if nobody needs its layout changed. And it leaves the encode
+usage off a decoder's pictures, which would oblige the importer to enable video encoding.
 
 ## Sound
 
@@ -262,13 +296,16 @@ notice.
 ## Layout
 
 ```
-native/include/ffwrap.h      the decoding contract: 29 functions, 2 opaque handles, no struct crosses
+native/include/ffwrap.h      the decoding contract: 56 functions, 2 opaque handles, no struct crosses
 native/ffwrap/ffwrap.c       pictures: libavformat, libavcodec, libswscale
+native/ffwrap/staging.c      decoding into the caller's memory (get_buffer2)
+native/ffwrap/gpu.c          decoding on the GPU: a Vulkan device by UUID, the decoder's images exported to another process
 native/ffwrap/audio.c        sound: libavformat, libavcodec, libswresample, miniaudio; its thread and clock
 native/ffwrap/miniaudio.c    miniaudio's implementation (device layer only, see ma.h)
 native/common.sh             the pins every build shares: FFmpeg's release source, miniaudio
 native/decode.sh             the decoding build: dav1d's pin, the patches, FFmpeg's configuration
-native/patches/              changes to FFmpeg: dav1d decoding into the application's memory (get_buffer2)
+native/patches/              changes to FFmpeg: dav1d decoding into the application's memory (get_buffer2); a Vulkan
+                             decoder's pictures exportable, in GENERAL, with no encode usage
 native/record/ffrecord.h     the recording contract: 8 functions, 1 opaque handle
 native/record/record.c       recording: libswscale to YUV, an AV1 encoder, libavformat to Matroska/WebM
 native/record.sh             the recording build's pins (FFmpeg and SVT-AV1 source) and FFmpeg's configuration
@@ -276,7 +313,9 @@ ffmpeg-wrapper-api/          FfmpegNatives, FfmpegRecordNatives (where an OS mod
                              (find, extract, load, in libs.txt's order), shared by both halves
 ffmpeg-wrapper/src/main/java/sibarum/ffmpeg/
     Ffmpeg.java              open a file, or its sound; FFmpeg's version
-    Video.java               an open file: info, output size, next frame, seek, close
+    Video.java               an open file: info, output size, next frame, seek, close; on the GPU, describe
+    Kept.java                a frame kept by reference: its block, or its GPU image and semaphore value
+    GpuImage.java            how another process imports a decoder's image
     Audio.java               its sound: play, pause, seek, volume, clock, length, close
     VideoInfo.java, Frame.java, VideoException.java
     CApi.java                one line per header function
@@ -309,9 +348,14 @@ it stages needs anything but Windows' own. On Linux it needs `cc`, `make`, `cmak
 `pkg-config`, plus nv-codec-headers and AMF's headers for those encoders. **The Linux recording build is written,
 not yet run.**
 
-The decoding build pins FFmpeg's release source (`common.sh`'s `FFMPEG_SRC`, shared with the recording build)
-and dav1d's (`decode.sh`'s `DAV1D`), checks each download against its sha256, and applies `native/patches`.
-miniaudio is pinned the same way (`MINIAUDIO` and `MINIAUDIO_SHA`), one header fetched into `native/miniaudio/`.
+The decoding build pins FFmpeg's release source (`common.sh`'s `FFMPEG_SRC`, shared with the recording build),
+dav1d's (`decode.sh`'s `DAV1D`) and Vulkan's headers (`VULKAN_HEADERS`, 1.4.335; VP9 needs 1.4.317 at least), checks
+each download against its sha256, and applies `native/patches`. FFmpeg is configured with `--enable-vulkan` and only
+the H.264, HEVC, AV1 and VP9 Vulkan hwaccels, and the configure step fails if any of the four is left out. Nothing of
+Vulkan is linked: FFmpeg and the shim both load the system's Vulkan loader at run time (`vulkan-1.dll`,
+`libvulkan.so.1`), so a machine without one decodes on the CPU as before. miniaudio is pinned the same way
+(`MINIAUDIO` and `MINIAUDIO_SHA`), one header fetched into `native/miniaudio/`. **The Vulkan build is run on Windows
+(2026-11-23); on Linux it is written and not run**, as the rest of the Linux build is.
 
 - **Windows:** the script runs itself under MSYS2's UCRT64 (at `C:\msys64`), with
   `pacman -S make diffutils patch mingw-w64-ucrt-x86_64-{gcc,meson,ninja,pkgconf,nasm,zlib}`, and compiles the

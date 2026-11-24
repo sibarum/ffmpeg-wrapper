@@ -30,6 +30,7 @@ esac
 
 fetch_verified "$FFMPEG_SRC_URL" "ffmpeg/ffmpeg-$FFMPEG_SRC.tar.xz" "$FFMPEG_SRC_SHA"
 fetch_verified "$DAV1D_URL" "ffmpeg/dav1d-$DAV1D.tar.xz" "$DAV1D_SHA"
+fetch_verified "$VULKAN_HEADERS_URL" "ffmpeg/vulkan-headers-$VULKAN_HEADERS.tar.gz" "$VULKAN_HEADERS_SHA"
 fetch_miniaudio
 
 WORK=$(mktemp -d)
@@ -38,10 +39,11 @@ PREFIX="$WORK/prefix"
 
 # Position-independent, as it goes into a shared libavcodec (meson's default for a static library, said anyway).
 build_dav1d "ffmpeg/dav1d-$DAV1D.tar.xz" "$WORK" "$PREFIX" -Db_staticpic=true
+unpack_vulkan_headers "ffmpeg/vulkan-headers-$VULKAN_HEADERS.tar.gz" "$WORK/vulkan-headers"
 
 unpack_ffmpeg "ffmpeg/ffmpeg-$FFMPEG_SRC.tar.xz" "$WORK/ffmpeg"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-configure_decoding "$WORK/ffmpeg" "$PREFIX" --pkg-config-flags=--static --enable-pic \
+configure_decoding "$WORK/ffmpeg" "$PREFIX" "$WORK/vulkan-headers/include" --pkg-config-flags=--static --enable-pic \
     --extra-ldflags="-static-libgcc"
 make -C "$WORK/ffmpeg" -j"$(nproc)"
 make -C "$WORK/ffmpeg" install
@@ -52,7 +54,9 @@ mkdir -p "$DEST" build
 : > "$DEST/libs.txt"
 
 "${CC:-cc}" -O2 -shared -fPIC -Wall -fvisibility=hidden -I "$COMMON/include" -I "$COMMON/miniaudio" -I "$PREFIX/include" \
-    "$COMMON/ffwrap/ffwrap.c" "$COMMON/ffwrap/audio.c" "$COMMON/ffwrap/level.c" "$COMMON/ffwrap/staging.c" "$COMMON/ffwrap/miniaudio.c" -o build/libffwrap.so \
+    -I "$WORK/vulkan-headers/include" \
+    "$COMMON/ffwrap/ffwrap.c" "$COMMON/ffwrap/audio.c" "$COMMON/ffwrap/level.c" "$COMMON/ffwrap/staging.c" \
+    "$COMMON/ffwrap/gpu.c" "$COMMON/ffwrap/miniaudio.c" -o build/libffwrap.so \
     -L "$PREFIX/lib" -lavformat -lavcodec -lswresample -lswscale -lavutil -lpthread -lm -ldl \
     -static-libgcc -Wl,-rpath,'$ORIGIN'
 for lib in $LIBS; do
